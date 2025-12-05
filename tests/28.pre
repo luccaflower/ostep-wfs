@@ -1,0 +1,2 @@
+# one-time per-test setup (build tools and the test binary only)
+make -C solution >/dev/null 2>&1 && make -C tests 28 >/dev/null 2>&1
