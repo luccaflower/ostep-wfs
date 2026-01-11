@@ -1,3 +1,4 @@
+#include <asm-generic/errno-base.h>
 #include <stddef.h>
 #define FUSE_USE_VERSION 30
 #include "wfs.h"
@@ -185,6 +186,7 @@ get_inode_from_path(char* path, struct wfs_inode** inode)
             if (!strcmp(dir->name, head)) {
                 current = &root[dir->num];
                 found = 1;
+                break;
             }
         }
         if (!found) {
@@ -260,7 +262,15 @@ allocate_data_block(void)
 {
     /* TODO: Use the data bitmap to allocate a free data block and return its
      * on-disk byte OFFSET. Handle error appropriately. */
-    return 0;
+    struct wfs_sb* super = get_super();
+    uint32_t* bitmap = (uint32_t*)((char*)mregion + super->d_bitmap_ptr);
+    ssize_t num =
+      allocate_block(bitmap, super->num_data_blocks / (sizeof(*bitmap) * 8));
+    if (num < 0) {
+        wfs_error = -ENOSPC;
+        return 0;
+    }
+    return super->d_blocks_ptr + (BLOCK_SIZE * num);
 }
 
 void
@@ -316,7 +326,21 @@ add_dentry(struct wfs_inode* parent, int num, char* name)
 {
     /*TODO: insert dentry if there is an empty slot.
      We will not do indirect blocks with directories*/
-    return -ENOSYS;
+    int offset = allocate_data_block();
+    if (!offset) {
+        return wfs_error;
+    }
+    struct wfs_dentry* dir = (struct wfs_dentry*)((char*)mregion + offset);
+    dir->num = num;
+    strncpy(dir->name, name, MAX_NAME);
+    dir->name[MAX_NAME - 1] = '\0';
+    for (size_t i = 0; i < N_BLOCKS; i++) {
+        if (!parent->blocks[i]) {
+            parent->blocks[i] = offset;
+            break;
+        }
+    }
+    return 0;
 }
 
 int
