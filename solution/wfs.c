@@ -166,15 +166,13 @@ get_inode_from_path(char* path, struct wfs_inode** inode)
      * root inode. For each component, scan the current directory's dentries
      * (via data_offset) to find the child inode; on missing component return
      * -ENOENT, otherwise set *inode to the final inode and return 0. */
-    printf("path: %s\n", path);
     char *head, *tail;
     tail = path + 1;
-    struct wfs_sb* super = (struct wfs_sb*)mregion;
+    struct wfs_sb* super = get_super();
     struct wfs_inode* root =
       (struct wfs_inode*)((char*)mregion + super->i_blocks_ptr);
     struct wfs_inode* current = root;
     while ((head = strsep(&tail, "/")) && strcmp(head, "")) {
-        printf("head: %s, tail: %s\n", head, tail);
         char found = 0;
         for (size_t i = 0; i < N_BLOCKS; i++) {
             off_t offset = current->blocks[i];
@@ -242,8 +240,19 @@ allocate_inode(void)
     /* TODO: Allocate an inode slot by marking the inode bitmap and return a
      * pointer to the inode block within the mapped image (or NULL on failure).
      */
-    wfs_error = -ENOSPC;
-    return NULL;
+    struct wfs_sb* super = get_super();
+    uint32_t* bitmap = (uint32_t*)((char*)mregion + super->i_bitmap_ptr);
+    ssize_t num =
+      allocate_block(bitmap, super->num_inodes / (sizeof(*bitmap) * 8));
+    if (num < 0) {
+        wfs_error = -ENOSPC;
+        return NULL;
+    }
+    struct wfs_inode* root =
+      (struct wfs_inode*)((char*)mregion + super->i_blocks_ptr);
+    struct wfs_inode* node = &root[num];
+    node->num = num;
+    return node;
 }
 
 off_t
@@ -307,7 +316,7 @@ add_dentry(struct wfs_inode* parent, int num, char* name)
 {
     /*TODO: insert dentry if there is an empty slot.
      We will not do indirect blocks with directories*/
-    return 0;
+    return -ENOSYS;
 }
 
 int
@@ -345,7 +354,38 @@ wfs_mknod(const char* path, mode_t mode, dev_t dev)
 {
     (void)dev; /* TODO */
     printf("wfs_mknod: %s\n", path);
-    return -ENOSYS;
+    // get inode of parent of path
+    // allocate new inode
+    // add diretory entry to parent
+    //  mknod /a/b/c
+    //  -> get_inode_from_path /a/b
+    //  -> allocate_inode
+    //  -> add_dentry c, inode
+    const char* name = strrchr(path, '/');
+    ptrdiff_t prefix_len = name - path;
+    // don't include / in the name
+    name++;
+    char* prefix = Malloc(prefix_len + 1);
+    memcpy(prefix, path, prefix_len);
+    prefix[prefix_len] = '\0';
+    struct wfs_inode* parent;
+    int get_inode_err = get_inode_from_path(prefix, &parent);
+    if (get_inode_err) {
+        return get_inode_err;
+    }
+    struct wfs_inode* new_node = allocate_inode();
+    if (!new_node) {
+        return wfs_error;
+    }
+    fillin_inode(new_node, mode);
+
+    char* name_cpy = Malloc(strlen(name) + 1);
+    strcpy(name_cpy, name);
+    int add_dentry_err = add_dentry(parent, new_node->num, name_cpy);
+    if (add_dentry_err) {
+        return add_dentry_err;
+    }
+    return 0;
 }
 int
 wfs_mkdir(const char* path, mode_t mode)
