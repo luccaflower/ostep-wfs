@@ -1,65 +1,121 @@
+#include <stddef.h>
 #define FUSE_USE_VERSION 30
-#include <stdint.h>
-#include <stdio.h>
+#include "wfs.h"
+#include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <unistd.h>
+#include <fuse.h>
+#include <libgen.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <libgen.h>
-#include <stdlib.h>
-#include <fuse.h>
-#include <assert.h>
-#include <string.h>
-#include <ctype.h>
 #include <time.h>
-#include "wfs.h"
+#include <unistd.h>
 
 /* --------------------------------------------------------------------------
  * CS537 P6 Filesystem Project Starter
  *
  * You will implement the mini WFS filesystem in FOUR STAGES:
- *  1. FILE IT UP           : Basic filesystem (superblock, inode alloc, data blocks,
- *                            create files/directories, read/write, readdir, unlink).
+ *  1. FILE IT UP           : Basic filesystem (superblock, inode alloc, data
+ * blocks, create files/directories, read/write, readdir, unlink).
  *  2. Show me the Big Picture : statfs reporting global filesystem statistics.
  *  3. Tick Tok Tick Tok    : Correct atime/mtime/ctime handling on operations.
- *  4. Colour Colour ...    : Extended attribute user.color and colored ls output.
+ *  4. Colour Colour ...    : Extended attribute user.color and colored ls
+ * output.
  *
- * This file provides the skeleton you must complete. Every TODO marker corresponds
- * to required functionality. Keep code modular; do not monolithically grow one
- * function. You are encouraged to add helper functions and files as needed.
+ * This file provides the skeleton you must complete. Every TODO marker
+ * corresponds to required functionality. Keep code modular; do not
+ * monolithically grow one function. You are encouraged to add helper functions
+ * and files as needed.
  * --------------------------------------------------------------------------
  */
 
 /* --------------------------- Globals / Mount ------------------------------ */
-void *mregion; // mapped disk image
+void* mregion; // mapped disk image
 int wfs_error; // last error to return through FUSE
 
-struct color_entry { const char *name; uint8_t code; };
+/* ------ libc ------- */
+
+void
+unix_error(char* msg, int err)
+{
+    fprintf(stderr, "%s: %s\n", msg, strerror(err));
+    exit(1);
+}
+
+void*
+Malloc(size_t size)
+{
+    void* ptr = malloc(size);
+    if (!ptr) {
+        unix_error("Malloc", errno);
+    }
+    return ptr;
+}
+
+void*
+Calloc(size_t count, size_t size)
+{
+    void* ptr = calloc(count, size);
+    if (!ptr) {
+        unix_error("Malloc", errno);
+    }
+    return ptr;
+}
+
+void*
+Realloc(void* oldptr, size_t newsize)
+{
+    void* newptr = realloc(oldptr, newsize);
+    if (!newptr) {
+        unix_error("realloc", errno);
+    }
+    return newptr;
+}
+
+struct color_entry
+{
+    const char* name;
+    uint8_t code;
+};
 static const struct color_entry color_table[] = {
-    {"none",    WFS_COLOR_NONE},
-    {"red",     WFS_COLOR_RED},
-    {"green",   WFS_COLOR_GREEN},
-    {"blue",    WFS_COLOR_BLUE},
-    {"yellow",  WFS_COLOR_YELLOW},
-    {"magenta", WFS_COLOR_MAGENTA},
-    {"cyan",    WFS_COLOR_CYAN},
-    {"white",   WFS_COLOR_WHITE},
-    {"black",   WFS_COLOR_BLACK},
-    {"orange",  WFS_COLOR_ORANGE},
-    {"purple",  WFS_COLOR_PURPLE},
-    {"gray",    WFS_COLOR_GRAY},
+    { "none", WFS_COLOR_NONE },     { "red", WFS_COLOR_RED },
+    { "green", WFS_COLOR_GREEN },   { "blue", WFS_COLOR_BLUE },
+    { "yellow", WFS_COLOR_YELLOW }, { "magenta", WFS_COLOR_MAGENTA },
+    { "cyan", WFS_COLOR_CYAN },     { "white", WFS_COLOR_WHITE },
+    { "black", WFS_COLOR_BLACK },   { "orange", WFS_COLOR_ORANGE },
+    { "purple", WFS_COLOR_PURPLE }, { "gray", WFS_COLOR_GRAY },
 };
 
-int parse_color_name(const char *s, uint8_t *out_code) {
-    if (!s || !out_code) return 0;
-    char buf[32]; size_t n = 0;
-    while (s[n] && n + 1 < sizeof(buf)) { buf[n] = (char)tolower((unsigned char)s[n]); n++; }
+int
+parse_color_name(const char* s, uint8_t* out_code)
+{
+    if (!s || !out_code)
+        return 0;
+    char buf[32];
+    size_t n = 0;
+    while (s[n] && n + 1 < sizeof(buf)) {
+        buf[n] = (char)tolower((unsigned char)s[n]);
+        n++;
+    }
     buf[n] = '\0';
-    for (size_t i = 0; i < sizeof(color_table)/sizeof(color_table[0]); i++) {
-        if (strcmp(buf, color_table[i].name) == 0) { *out_code = color_table[i].code; return 1; }
+    for (size_t i = 0; i < sizeof(color_table) / sizeof(color_table[0]); i++) {
+        if (strcmp(buf, color_table[i].name) == 0) {
+            *out_code = color_table[i].code;
+            return 1;
+        }
     }
     return 0;
+}
+
+static inline struct wfs_sb*
+get_super(void)
+{
+    return (struct wfs_sb*)mregion;
 }
 
 /* Return the color name decorated with ANSI escape codes so terminals
@@ -67,55 +123,102 @@ int parse_color_name(const char *s, uint8_t *out_code) {
  * of the xattr will receive the escape sequences. If you want raw
  * names for scripting, keep a separate helper returning undecorated
  * names. */
-typedef struct { const char *ansi; const char *name; } wfs_color_info;
+typedef struct
+{
+    const char* ansi;
+    const char* name;
+} wfs_color_info;
 
-static inline const wfs_color_info* wfs_color_from_code(uint8_t code) {
+static inline const wfs_color_info*
+wfs_color_from_code(uint8_t code)
+{
     static const wfs_color_info table[] = {
-        [WFS_COLOR_NONE]    = { "",               "none"    },
-        [WFS_COLOR_RED]     = { "\033[31m",       "red"     },
-        [WFS_COLOR_GREEN]   = { "\033[32m",       "green"   },
-        [WFS_COLOR_BLUE]    = { "\033[34m",       "blue"    },
-        [WFS_COLOR_YELLOW]  = { "\033[33m",       "yellow"  },
-        [WFS_COLOR_MAGENTA] = { "\033[35m",       "magenta" },
-        [WFS_COLOR_CYAN]    = { "\033[36m",       "cyan"    },
-        [WFS_COLOR_WHITE]   = { "\033[37m",       "white"   },
-        [WFS_COLOR_BLACK]   = { "\033[30m",       "black"   },
-        [WFS_COLOR_ORANGE]  = { "\033[38;5;208m", "orange"  },
-        [WFS_COLOR_PURPLE]  = { "\033[35m",       "purple"  },
-        [WFS_COLOR_GRAY]    = { "\033[90m",       "gray"    },
+        [WFS_COLOR_NONE] = { "", "none" },
+        [WFS_COLOR_RED] = { "\033[31m", "red" },
+        [WFS_COLOR_GREEN] = { "\033[32m", "green" },
+        [WFS_COLOR_BLUE] = { "\033[34m", "blue" },
+        [WFS_COLOR_YELLOW] = { "\033[33m", "yellow" },
+        [WFS_COLOR_MAGENTA] = { "\033[35m", "magenta" },
+        [WFS_COLOR_CYAN] = { "\033[36m", "cyan" },
+        [WFS_COLOR_WHITE] = { "\033[37m", "white" },
+        [WFS_COLOR_BLACK] = { "\033[30m", "black" },
+        [WFS_COLOR_ORANGE] = { "\033[38;5;208m", "orange" },
+        [WFS_COLOR_PURPLE] = { "\033[35m", "purple" },
+        [WFS_COLOR_GRAY] = { "\033[90m", "gray" },
     };
-    if (code < WFS_COLOR_MAX) return &table[code];
+    if (code < WFS_COLOR_MAX)
+        return &table[code];
     return &table[WFS_COLOR_NONE];
 }
 
-// Helper: strip ANSI color sequences from names (useful when colorizing ls output)
-void strip_ansi_codes(const char *in, char *out, size_t out_len)
+// Helper: strip ANSI color sequences from names (useful when colorizing ls
+// output)
+void
+strip_ansi_codes(const char* in, char* out, size_t out_len)
 {
     /*TODO*/
 }
 
-int get_inode_from_path(char *path, struct wfs_inode **inode)
+int
+get_inode_from_path(char* path, struct wfs_inode** inode)
 {
-    /* TODO: Resolve absolute paths by splitting on '/' and walking from the root inode.
-     * For each component, scan the current directory's dentries (via data_offset) to find the child inode;
-     * on missing component return -ENOENT, otherwise set *inode to the final inode and return 0. */
-    (void)path; (void)inode;
+    /* TODO: Resolve absolute paths by splitting on '/' and walking from the
+     * root inode. For each component, scan the current directory's dentries
+     * (via data_offset) to find the child inode; on missing component return
+     * -ENOENT, otherwise set *inode to the final inode and return 0. */
+    printf("path: %s\n", path);
+    char *head, *tail;
+    tail = path + 1;
+    struct wfs_sb* super = (struct wfs_sb*)mregion;
+    struct wfs_inode* root =
+      (struct wfs_inode*)((char*)mregion + super->i_blocks_ptr);
+    struct wfs_inode* current = root;
+    while ((head = strsep(&tail, "/")) && strcmp(head, "")) {
+        printf("head: %s, tail: %s\n", head, tail);
+        char found = 0;
+        for (size_t i = 0; i < N_BLOCKS; i++) {
+            off_t offset = current->blocks[i];
+            if (!offset) {
+                continue;
+            }
+            assert(offset >= super->d_blocks_ptr);
+            struct wfs_dentry* dir =
+              (struct wfs_dentry*)((char*)mregion + offset);
+            if (!strcmp(dir->name, head)) {
+                current = &root[dir->num];
+                found = 1;
+            }
+        }
+        if (!found) {
+            return -ENOENT;
+        }
+    }
+    *inode = current;
     return 0;
-
 }
-void free_bitmap(uint32_t position, uint32_t* bitmap) {
+void
+free_bitmap(uint32_t position, uint32_t* bitmap)
+{
     /*TODO: Clear the bit at 'position' in the bitmap */
 }
 
-struct wfs_inode *retrieve_inode(int inum) {
+struct wfs_inode*
+retrieve_inode(int inum)
+{
     (void)inum;
     /* TODO:
-     * Use superblock fields (i_blocks_ptr, BLOCK_SIZE stride) to compute a pointer to inode 'inum
-     * Also validate 'inum' via the inode bitmap before returning. */
-    return NULL;
+     * Use superblock fields (i_blocks_ptr, BLOCK_SIZE stride) to compute a
+     * pointer to inode 'inum Also validate 'inum' via the inode bitmap before
+     * returning. */
+    struct wfs_sb* sb = get_super();
+    struct wfs_inode* inodes =
+      (struct wfs_inode*)((char*)mregion + sb->i_blocks_ptr);
+    return &inodes[inum];
 }
 
-ssize_t allocate_block(uint32_t* bitmap, size_t len) {
+ssize_t
+allocate_block(uint32_t* bitmap, size_t len)
+{
     for (uint32_t i = 0; i < len; i++) {
         uint32_t bm_region = bitmap[i];
         if (bm_region == 0xFFFFFFFF) {
@@ -125,52 +228,69 @@ ssize_t allocate_block(uint32_t* bitmap, size_t len) {
             if (!((bm_region >> k) & 0x1)) { // it is free
                 // allocate
                 bitmap[i] = bitmap[i] | (0x1 << k);
-                return 32*i + k;
-                //return block_region + (BLOCK_SIZE * (32*i + k));
+                return 32 * i + k;
+                // return block_region + (BLOCK_SIZE * (32*i + k));
             }
         }
     }
     return -1; // no free blocks found
 }
 
-struct wfs_inode *allocate_inode(void) {
+struct wfs_inode*
+allocate_inode(void)
+{
     /* TODO: Allocate an inode slot by marking the inode bitmap and return a
-     * pointer to the inode block within the mapped image (or NULL on failure). */
+     * pointer to the inode block within the mapped image (or NULL on failure).
+     */
     wfs_error = -ENOSPC;
     return NULL;
 }
 
-off_t allocate_data_block(void) {
+off_t
+allocate_data_block(void)
+{
     /* TODO: Use the data bitmap to allocate a free data block and return its
      * on-disk byte OFFSET. Handle error appropriately. */
     return 0;
 }
 
-void free_inode(struct wfs_inode *inode) {
+void
+free_inode(struct wfs_inode* inode)
+{
     (void)inode;
     /* TODO: Clear the inode bitmap entry and zero the inode block. */
 }
 
-void free_block(off_t blk_offset) {
+void
+free_block(off_t blk_offset)
+{
     (void)blk_offset;
     /* TODO: Mark the data block free in the data bitmap and zero it. */
 }
 
-/* Return pointer to file offset; alloc if requested. Supports direct + single indirect. */
-char *data_offset(struct wfs_inode *inode, off_t offset, int alloc) {
-    (void)inode; (void)offset; (void)alloc;
+/* Return pointer to file offset; alloc if requested. Supports direct + single
+ * indirect. */
+char*
+data_offset(struct wfs_inode* inode, off_t offset, int alloc)
+{
+    (void)inode;
+    (void)offset;
+    (void)alloc;
     /*
     - Translate a file byte offset into a location within the on-disk storage.
-    - Support the inode’s addressing model (direct blocks plus a single level of indirection).
+    - Support the inode’s addressing model (direct blocks plus a single level of
+    indirection).
     - Enforce capacity limits and report errors appropriately.
     - Optionally provision storage for missing pieces when requested.
-    - Return a pointer into the mapped image at the resolved location within a block.
+    - Return a pointer into the mapped image at the resolved location within a
+    block.
     */
     wfs_error = -ENOSPC;
     return NULL;
 }
 
-void fillin_inode(struct wfs_inode* inode, mode_t mode)
+void
+fillin_inode(struct wfs_inode* inode, mode_t mode)
 {
     inode->mode = mode;
     inode->uid = getuid();
@@ -182,69 +302,113 @@ void fillin_inode(struct wfs_inode* inode, mode_t mode)
     /* TODO PART 4: Initialize color = none. */
 }
 
-int add_dentry(struct wfs_inode* parent, int num, char* name)
+int
+add_dentry(struct wfs_inode* parent, int num, char* name)
 {
-   /*TODO: insert dentry if there is an empty slot.
-    We will not do indirect blocks with directories*/
+    /*TODO: insert dentry if there is an empty slot.
+     We will not do indirect blocks with directories*/
     return 0;
 }
 
-int remove_dentry(struct wfs_inode *dir, int inum)
+int
+remove_dentry(struct wfs_inode* dir, int inum)
 {
-    /*TODO: Use inode 0 as a "deleted" inode. 
-    So any directory entry could be marked as 0 to indicate it is deleted. 
+    /*TODO: Use inode 0 as a "deleted" inode.
+    So any directory entry could be marked as 0 to indicate it is deleted.
     Removed dentries can result in "holes" in the dentry list, thus it is
     important to use the first available slot in add_dentry() */
     return 0;
 }
 
 /* --------------------------- FUSE Operations ------------------------------ */
-int wfs_getattr(const char *path, struct stat *st)
+int
+wfs_getattr(const char* path, struct stat* st)
 {
     /* TODO */
-    return -ENOSYS;
+    printf("wfs_getattr: %s\n", path);
+    struct wfs_inode* inode;
+    char* path_cpy = Malloc(strlen(path) + 1);
+    strcpy(path_cpy, path);
+    int err = get_inode_from_path(path_cpy, &inode);
+    if (err) {
+        return err;
+    }
+    st->st_ino = inode->num;      /* Inode number */
+    st->st_mode = inode->mode;    /* File type and mode */
+    st->st_uid = inode->uid;      /* User ID of owner */
+    st->st_gid = inode->gid;      /* Group ID of owner */
+    st->st_nlink = inode->nlinks; /* Number of links */
+    return 0;
 }
-int wfs_mknod(const char *path, mode_t mode, dev_t dev)
+int
+wfs_mknod(const char* path, mode_t mode, dev_t dev)
 {
     (void)dev; /* TODO */
+    printf("wfs_mknod: %s\n", path);
     return -ENOSYS;
 }
-int wfs_mkdir(const char *path, mode_t mode)
-{ 
+int
+wfs_mkdir(const char* path, mode_t mode)
+{
     /* TODO */
+    printf("wfs_mkdir: %s\n", path);
     return -ENOSYS;
 }
-int wfs_read(const char *path, char *buf, size_t len, off_t off, struct fuse_file_info *fi)
+int
+wfs_read(const char* path,
+         char* buf,
+         size_t len,
+         off_t off,
+         struct fuse_file_info* fi)
 {
     (void)fi; /* TODO */
+    printf("wfs_read: %s\n", path);
     return -ENOSYS;
 }
-int wfs_write(const char *path, const char *buf, size_t len, off_t off, struct fuse_file_info *fi)
+int
+wfs_write(const char* path,
+          const char* buf,
+          size_t len,
+          off_t off,
+          struct fuse_file_info* fi)
 {
     (void)fi; /* TODO */
+    printf("wfs_write: %s\n", path);
     return -ENOSYS;
 }
-int wfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t off, struct fuse_file_info *fi)
+int
+wfs_readdir(const char* path,
+            void* buf,
+            fuse_fill_dir_t filler,
+            off_t off,
+            struct fuse_file_info* fi)
 {
     (void)off;
     (void)fi; /* TODO */
+    printf("wfs_readdir: %s\n", path);
     return -ENOSYS;
 }
-int wfs_unlink(const char *path)
-{ 
+int
+wfs_unlink(const char* path)
+{
     /* TODO */
+    printf("wfs_unlink: %s\n", path);
     return -ENOSYS;
 }
-int wfs_rmdir(const char *path)
-{ 
+int
+wfs_rmdir(const char* path)
+{
     /* TODO */
+    printf("wfs_rmdir: %s\n", path);
     return -ENOSYS;
 }
 
 /* TODO PART 2: statfs implementation */
-int wfs_statfs(const char *path, struct statvfs *st)
+int
+wfs_statfs(const char* path, struct statvfs* st)
 {
     (void)path; /* TODO */
+    printf("wfs_statfs: %s\n", path);
     return -ENOSYS;
 }
 
@@ -253,7 +417,12 @@ Atime: successful read of file data or directory list;
 Mtime/Ctime: upon content/metadata change */
 
 /* TODO PART 4: xattr user.color + colored names when process name == "ls" */
-int wfs_setxattr(const char *path, const char *name, const char *value, size_t size, int flags)
+int
+wfs_setxattr(const char* path,
+             const char* name,
+             const char* value,
+             size_t size,
+             int flags)
 {
     (void)path;
     (void)name;
@@ -262,7 +431,8 @@ int wfs_setxattr(const char *path, const char *name, const char *value, size_t s
     (void)flags;
     return -ENOSYS;
 }
-int wfs_getxattr(const char *path, const char *name, char *value, size_t size)
+int
+wfs_getxattr(const char* path, const char* name, char* value, size_t size)
 {
     (void)path;
     (void)name;
@@ -270,7 +440,8 @@ int wfs_getxattr(const char *path, const char *name, char *value, size_t size)
     (void)size;
     return -ENOSYS;
 }
-int wfs_removexattr(const char *path, const char *name)
+int
+wfs_removexattr(const char* path, const char* name)
 {
     (void)path;
     (void)name;
@@ -293,7 +464,8 @@ static struct fuse_operations wfs_ops = {
 };
 
 /* ------------------------------ Mount Entry ------------------------------- */
-int main(int argc, char *argv[])
+int
+main(int argc, char* argv[])
 {
     int fuse_stat;
     struct stat sb;
@@ -302,7 +474,7 @@ int main(int argc, char *argv[])
 
     // shift args down by one for fuse
     for (int i = 2; i < argc; i++) {
-        argv[i-1] = argv[i];
+        argv[i - 1] = argv[i];
     }
     argc -= 1;
 
