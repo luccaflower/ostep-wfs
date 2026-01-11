@@ -163,10 +163,6 @@ strip_ansi_codes(const char* in, char* out, size_t out_len)
 int
 get_inode_from_path(char* path, struct wfs_inode** inode)
 {
-    /* TODO: Resolve absolute paths by splitting on '/' and walking from the
-     * root inode. For each component, scan the current directory's dentries
-     * (via data_offset) to find the child inode; on missing component return
-     * -ENOENT, otherwise set *inode to the final inode and return 0. */
     char *head, *tail;
     tail = path + 1;
     struct wfs_sb* super = get_super();
@@ -353,6 +349,16 @@ remove_dentry(struct wfs_inode* dir, int inum)
     return 0;
 }
 
+void
+mapattr(struct wfs_inode* inode, struct stat* st)
+{
+    st->st_ino = inode->num;      /* Inode number */
+    st->st_mode = inode->mode;    /* File type and mode */
+    st->st_uid = inode->uid;      /* User ID of owner */
+    st->st_gid = inode->gid;      /* Group ID of owner */
+    st->st_nlink = inode->nlinks; /* Number of links */
+}
+
 /* --------------------------- FUSE Operations ------------------------------ */
 int
 wfs_getattr(const char* path, struct stat* st)
@@ -366,11 +372,7 @@ wfs_getattr(const char* path, struct stat* st)
     if (err) {
         return err;
     }
-    st->st_ino = inode->num;      /* Inode number */
-    st->st_mode = inode->mode;    /* File type and mode */
-    st->st_uid = inode->uid;      /* User ID of owner */
-    st->st_gid = inode->gid;      /* Group ID of owner */
-    st->st_nlink = inode->nlinks; /* Number of links */
+    mapattr(inode, st);
     return 0;
 }
 int
@@ -405,10 +407,12 @@ wfs_mknod(const char* path, mode_t mode, dev_t dev)
 
     char* name_cpy = Malloc(strlen(name) + 1);
     strcpy(name_cpy, name);
+    name_cpy[strlen(name)] = '\0';
     int add_dentry_err = add_dentry(parent, new_node->num, name_cpy);
     if (add_dentry_err) {
         return add_dentry_err;
     }
+    free(name_cpy);
     return 0;
 }
 int
@@ -450,7 +454,33 @@ wfs_readdir(const char* path,
     (void)off;
     (void)fi; /* TODO */
     printf("wfs_readdir: %s\n", path);
-    return -ENOSYS;
+    char* path_cpy = Malloc(strlen(path) + 1);
+    strcpy(path_cpy, path);
+    struct wfs_inode* node;
+    int err = get_inode_from_path(path_cpy, &node);
+    if (err) {
+        return err;
+    }
+    struct wfs_sb* super = get_super();
+    struct wfs_inode* root =
+      (struct wfs_inode*)((char*)mregion + super->i_blocks_ptr);
+    for (size_t i = 0; i < N_BLOCKS; i++) {
+        off_t offset = node->blocks[i];
+        if (!offset) {
+            continue;
+        }
+        struct wfs_dentry* dir = (struct wfs_dentry*)((char*)mregion + offset);
+        struct wfs_inode* inode = &root[dir->num];
+
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        mapattr(inode, &st);
+        int fill_err = filler(buf, dir->name, &st, 0);
+        if (fill_err) {
+            return -ENOMEM;
+        }
+    }
+    return 0;
 }
 int
 wfs_unlink(const char* path)
