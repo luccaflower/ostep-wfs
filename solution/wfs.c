@@ -357,6 +357,7 @@ mapattr(struct wfs_inode* inode, struct stat* st)
     st->st_uid = inode->uid;      /* User ID of owner */
     st->st_gid = inode->gid;      /* Group ID of owner */
     st->st_nlink = inode->nlinks; /* Number of links */
+    st->st_size = inode->size;
 }
 
 /* --------------------------- FUSE Operations ------------------------------ */
@@ -369,6 +370,7 @@ wfs_getattr(const char* path, struct stat* st)
     char* path_cpy = Malloc(strlen(path) + 1);
     strcpy(path_cpy, path);
     int err = get_inode_from_path(path_cpy, &inode);
+    free(path_cpy);
     if (err) {
         return err;
     }
@@ -396,6 +398,7 @@ wfs_mknod(const char* path, mode_t mode, dev_t dev)
     prefix[prefix_len] = '\0';
     struct wfs_inode* parent;
     int get_inode_err = get_inode_from_path(prefix, &parent);
+    free(prefix);
     if (get_inode_err) {
         return get_inode_err;
     }
@@ -409,10 +412,10 @@ wfs_mknod(const char* path, mode_t mode, dev_t dev)
     strcpy(name_cpy, name);
     name_cpy[strlen(name)] = '\0';
     int add_dentry_err = add_dentry(parent, new_node->num, name_cpy);
+    free(name_cpy);
     if (add_dentry_err) {
         return add_dentry_err;
     }
-    free(name_cpy);
     return 0;
 }
 int
@@ -431,7 +434,34 @@ wfs_read(const char* path,
 {
     (void)fi; /* TODO */
     printf("wfs_read: %s\n", path);
-    return -ENOSYS;
+    char* path_cpy = Malloc(strlen(path) + 1);
+    strcpy(path_cpy, path);
+    struct wfs_inode* inode;
+    int err = get_inode_from_path(path_cpy, &inode);
+    free(path_cpy);
+    if (err) {
+        return err;
+    }
+    size_t read = 0;
+    size_t max_read = len < inode->size ? len : inode->size;
+    size_t block_i = 0;
+    while (read < max_read && block_i < N_BLOCKS) {
+        off_t data_offset = inode->blocks[block_i];
+        if (!data_offset) {
+            printf(
+              "WARN: no block, yet size implies more data to read [inode=%d]\n",
+              inode->num);
+            return read;
+        }
+        char* data = (char*)mregion + data_offset;
+        size_t to_read =
+          BLOCK_SIZE < max_read - read ? BLOCK_SIZE : max_read - read;
+        printf("read: copying %zu bytes into output buffer\n", to_read);
+        memcpy(&buf[read], data, to_read);
+        read += to_read;
+        block_i++;
+    }
+    return read;
 }
 int
 wfs_write(const char* path,
@@ -442,7 +472,39 @@ wfs_write(const char* path,
 {
     (void)fi; /* TODO */
     printf("wfs_write: %s\n", path);
-    return -ENOSYS;
+    struct wfs_inode* inode;
+    char* path_cpy = Malloc(strlen(path) + 1);
+    strcpy(path_cpy, path);
+    int get_inode_err = get_inode_from_path(path_cpy, &inode);
+    if (get_inode_err) {
+        return get_inode_err;
+    }
+    size_t block_i = inode->size / BLOCK_SIZE;
+    size_t offset = inode->size % BLOCK_SIZE;
+    // TODO: indirect blocks
+    size_t written = 0;
+    printf(
+      "write [len=%zu block_i=%zu block_offset=%zu]\n", len, block_i, offset);
+    while (written < len) {
+        if (block_i >= N_BLOCKS) {
+            return -ENOSPC;
+        }
+        off_t block_num = inode->blocks[block_i];
+        if (!block_num) {
+            block_num = allocate_data_block();
+            inode->blocks[block_i] = block_num;
+        }
+        char* data = (char*)mregion + block_num + offset;
+        size_t to_write = len - written > (BLOCK_SIZE - offset)
+                            ? (BLOCK_SIZE - offset)
+                            : len - written;
+        memcpy(data, &buf[written], to_write);
+        offset = 0;
+        written += to_write;
+        inode->size += to_write;
+        block_i++;
+    }
+    return written;
 }
 int
 wfs_readdir(const char* path,
