@@ -1,4 +1,5 @@
 #include <asm-generic/errno-base.h>
+#include <asm-generic/errno.h>
 #include <stddef.h>
 #define FUSE_USE_VERSION 30
 #include "wfs.h"
@@ -201,10 +202,8 @@ free_bitmap(uint32_t position, uint32_t* bitmap)
 struct wfs_inode*
 retrieve_inode(int inum)
 {
-    (void)inum;
     /* TODO:
-     * Use superblock fields (i_blocks_ptr, BLOCK_SIZE stride) to compute a
-     * pointer to inode 'inum Also validate 'inum' via the inode bitmap before
+     * Also validate 'inum' via the inode bitmap before
      * returning. */
     struct wfs_sb* sb = get_super();
     struct wfs_inode* inodes =
@@ -320,8 +319,6 @@ fillin_inode(struct wfs_inode* inode, mode_t mode)
 int
 add_dentry(struct wfs_inode* parent, int num, char* name)
 {
-    /*TODO: insert dentry if there is an empty slot.
-     We will not do indirect blocks with directories*/
     int offset = allocate_data_block();
     if (!offset) {
         return wfs_error;
@@ -364,7 +361,6 @@ mapattr(struct wfs_inode* inode, struct stat* st)
 int
 wfs_getattr(const char* path, struct stat* st)
 {
-    /* TODO */
     printf("wfs_getattr: %s\n", path);
     struct wfs_inode* inode;
     char* path_cpy = Malloc(strlen(path) + 1);
@@ -372,36 +368,31 @@ wfs_getattr(const char* path, struct stat* st)
     int err = get_inode_from_path(path_cpy, &inode);
     free(path_cpy);
     if (err) {
+        printf("wfs_getattr: %s\n", strerror(-err));
         return err;
     }
     mapattr(inode, st);
     return 0;
 }
-int
-wfs_mknod(const char* path, mode_t mode, dev_t dev)
+
+static char*
+prefix_from(const char* path, const char** name)
 {
-    (void)dev; /* TODO */
-    printf("wfs_mknod: %s\n", path);
-    // get inode of parent of path
-    // allocate new inode
-    // add diretory entry to parent
-    //  mknod /a/b/c
-    //  -> get_inode_from_path /a/b
-    //  -> allocate_inode
-    //  -> add_dentry c, inode
-    const char* name = strrchr(path, '/');
-    ptrdiff_t prefix_len = name - path;
-    // don't include / in the name
-    name++;
+    *name = strrchr(path, '/') + 1;
+    ptrdiff_t prefix_len = *name - path;
+    assert(prefix_len > 0);
     char* prefix = Malloc(prefix_len + 1);
     memcpy(prefix, path, prefix_len);
     prefix[prefix_len] = '\0';
-    struct wfs_inode* parent;
-    int get_inode_err = get_inode_from_path(prefix, &parent);
-    free(prefix);
-    if (get_inode_err) {
-        return get_inode_err;
-    }
+    return prefix;
+}
+
+static int
+create_inode(struct wfs_inode* parent,
+             const char* name,
+             mode_t mode,
+             struct wfs_inode** inode)
+{
     struct wfs_inode* new_node = allocate_inode();
     if (!new_node) {
         return wfs_error;
@@ -412,18 +403,65 @@ wfs_mknod(const char* path, mode_t mode, dev_t dev)
     strcpy(name_cpy, name);
     name_cpy[strlen(name)] = '\0';
     int add_dentry_err = add_dentry(parent, new_node->num, name_cpy);
-    free(name_cpy);
     if (add_dentry_err) {
+        printf("wfs_mknod: %s, %s\n", name_cpy, strerror(-add_dentry_err));
+        free(name_cpy);
         return add_dentry_err;
     }
+    free(name_cpy);
+    if (inode) {
+        *inode = new_node;
+    }
     return 0;
+}
+
+int
+wfs_mknod(const char* path, mode_t mode, dev_t dev)
+{
+    (void)dev; /* TODO */
+    printf("wfs_mknod: %s\n", path);
+    const char* name;
+    char* prefix = prefix_from(path, &name);
+    struct wfs_inode* parent;
+    int get_inode_err = get_inode_from_path(prefix, &parent);
+    if (get_inode_err) {
+        printf("wfs_mknod: %s, %s\n", prefix, strerror(-get_inode_err));
+        free(prefix);
+        return get_inode_err;
+    }
+    free(prefix);
+    return create_inode(parent, name, mode, NULL);
 }
 int
 wfs_mkdir(const char* path, mode_t mode)
 {
     /* TODO */
     printf("wfs_mkdir: %s\n", path);
-    return -ENOSYS;
+    const char* name;
+    char* prefix = prefix_from(path, &name);
+    struct wfs_inode* parent;
+    int get_inode_err = get_inode_from_path(prefix, &parent);
+    if (get_inode_err) {
+        printf("wfs_mknod: %s, %s\n", prefix, strerror(-get_inode_err));
+        free(prefix);
+        return get_inode_err;
+    }
+    free(prefix);
+    struct wfs_inode* new_node;
+    int create_inode_err =
+      create_inode(parent, name, mode | S_IFDIR, &new_node);
+    if (create_inode_err) {
+        return create_inode_err;
+    }
+    int add_dentry_err;
+    if ((add_dentry_err = add_dentry(new_node, new_node->num, ".")) ||
+        (add_dentry_err = add_dentry(new_node, parent->num, ".."))) {
+        return add_dentry_err;
+    };
+    new_node->nlinks++;
+    new_node->size++;
+    parent->nlinks++;
+    return 0;
 }
 int
 wfs_read(const char* path,
@@ -432,7 +470,7 @@ wfs_read(const char* path,
          off_t off,
          struct fuse_file_info* fi)
 {
-    (void)fi; /* TODO */
+    (void)fi;
     printf("wfs_read: %s\n", path);
     char* path_cpy = Malloc(strlen(path) + 1);
     strcpy(path_cpy, path);
@@ -440,8 +478,10 @@ wfs_read(const char* path,
     int err = get_inode_from_path(path_cpy, &inode);
     free(path_cpy);
     if (err) {
+        printf("wfs_read: %s\n", strerror(-err));
         return err;
     }
+    // TODO: offset
     size_t read = 0;
     size_t max_read = len < inode->size ? len : inode->size;
     size_t block_i = 0;
@@ -470,7 +510,7 @@ wfs_write(const char* path,
           off_t off,
           struct fuse_file_info* fi)
 {
-    (void)fi; /* TODO */
+    (void)fi;
     printf("wfs_write: %s\n", path);
     struct wfs_inode* inode;
     char* path_cpy = Malloc(strlen(path) + 1);
@@ -482,6 +522,7 @@ wfs_write(const char* path,
     size_t block_i = inode->size / BLOCK_SIZE;
     size_t offset = inode->size % BLOCK_SIZE;
     // TODO: indirect blocks
+    // TODO: offset
     size_t written = 0;
     printf(
       "write [len=%zu block_i=%zu block_offset=%zu]\n", len, block_i, offset);
