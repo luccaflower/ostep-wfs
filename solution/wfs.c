@@ -175,14 +175,19 @@ get_inode_from_path(char* path, struct wfs_inode** inode)
         for (size_t i = 0; i < N_BLOCKS; i++) {
             off_t offset = current->blocks[i];
             if (!offset) {
-                continue;
+                break;
             }
             assert(offset >= super->d_blocks_ptr);
-            struct wfs_dentry* dir =
+            struct wfs_dentry* dirs =
               (struct wfs_dentry*)((char*)mregion + offset);
-            if (!strcmp(dir->name, head)) {
-                current = &root[dir->num];
-                found = 1;
+            for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
+                if (!strcmp(dirs[j].name, head)) {
+                    current = &root[dirs[j].num];
+                    found = 1;
+                    break;
+                }
+            }
+            if (found) {
                 break;
             }
         }
@@ -237,6 +242,7 @@ allocate_inode(void)
     /* TODO: Allocate an inode slot by marking the inode bitmap and return a
      * pointer to the inode block within the mapped image (or NULL on failure).
      */
+    printf("allocating data block\n");
     struct wfs_sb* super = get_super();
     uint32_t* bitmap = (uint32_t*)((char*)mregion + super->i_bitmap_ptr);
     ssize_t num =
@@ -255,8 +261,7 @@ allocate_inode(void)
 off_t
 allocate_data_block(void)
 {
-    /* TODO: Use the data bitmap to allocate a free data block and return its
-     * on-disk byte OFFSET. Handle error appropriately. */
+    printf("allocating data block\n");
     struct wfs_sb* super = get_super();
     uint32_t* bitmap = (uint32_t*)((char*)mregion + super->d_bitmap_ptr);
     ssize_t num =
@@ -319,20 +324,24 @@ fillin_inode(struct wfs_inode* inode, mode_t mode)
 int
 add_dentry(struct wfs_inode* parent, int num, char* name)
 {
-    int offset = allocate_data_block();
+    int block_i = parent->size / DIR_PER_BLOCK;
+    int block_offset = parent->size % DIR_PER_BLOCK;
+    int offset = parent->blocks[block_i];
+
     if (!offset) {
-        return wfs_error;
-    }
-    struct wfs_dentry* dir = (struct wfs_dentry*)((char*)mregion + offset);
-    dir->num = num;
-    strncpy(dir->name, name, MAX_NAME);
-    dir->name[MAX_NAME - 1] = '\0';
-    for (size_t i = 0; i < N_BLOCKS; i++) {
-        if (!parent->blocks[i]) {
-            parent->blocks[i] = offset;
-            break;
+        offset = allocate_data_block();
+        if (!offset) {
+            return wfs_error;
         }
+        parent->blocks[block_i] = offset;
     }
+
+    struct wfs_dentry* dirs = (struct wfs_dentry*)((char*)mregion + offset);
+    struct wfs_dentry* my_dir = &dirs[block_offset];
+    my_dir->num = num;
+    strncpy(my_dir->name, name, MAX_NAME);
+    my_dir->name[MAX_NAME - 1] = '\0';
+    parent->size++;
     return 0;
 }
 
@@ -453,12 +462,6 @@ wfs_mkdir(const char* path, mode_t mode)
     if (create_inode_err) {
         return create_inode_err;
     }
-    int add_dentry_err;
-    if ((add_dentry_err = add_dentry(new_node, new_node->num, ".")) ||
-        (add_dentry_err = add_dentry(new_node, parent->num, ".."))) {
-        return add_dentry_err;
-    };
-    new_node->nlinks++;
     new_node->size++;
     parent->nlinks++;
     return 0;
@@ -572,15 +575,19 @@ wfs_readdir(const char* path,
         if (!offset) {
             continue;
         }
-        struct wfs_dentry* dir = (struct wfs_dentry*)((char*)mregion + offset);
-        struct wfs_inode* inode = &root[dir->num];
-
-        struct stat st;
-        memset(&st, 0, sizeof(st));
-        mapattr(inode, &st);
-        int fill_err = filler(buf, dir->name, &st, 0);
-        if (fill_err) {
-            return -ENOMEM;
+        struct wfs_dentry* dirs = (struct wfs_dentry*)((char*)mregion + offset);
+        for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
+            if (!dirs[j].num && !*dirs->name) {
+                continue;
+            }
+            struct wfs_inode* inode = &root[dirs[j].num];
+            struct stat st;
+            memset(&st, 0, sizeof(st));
+            mapattr(inode, &st);
+            int fill_err = filler(buf, dirs[j].name, &st, 0);
+            if (fill_err) {
+                return -ENOMEM;
+            }
         }
     }
     return 0;
@@ -590,7 +597,49 @@ wfs_unlink(const char* path)
 {
     /* TODO */
     printf("wfs_unlink: %s\n", path);
-    return -ENOSYS;
+    const char* name = path;
+    char* prefix = prefix_from(path, &name);
+    struct wfs_inode* d_inode;
+    int err = get_inode_from_path(prefix, &d_inode);
+    if (err) {
+        return err;
+    }
+    int found = 0;
+    struct wfs_inode* f_inode;
+    for (size_t i = 0; i < N_BLOCKS; i++) {
+        off_t dentry_offset = d_inode->blocks[i];
+        if (!dentry_offset) {
+            continue;
+        }
+        struct wfs_dentry* dir_entries =
+          (struct wfs_dentry*)((char*)mregion + dentry_offset);
+        for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
+            if (!strcmp(name, dir_entries[j].name)) {
+                f_inode = retrieve_inode(dir_entries[j].num);
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            break;
+        }
+    }
+    if (!found) {
+        return -ENOENT;
+    }
+    assert(f_inode->nlinks > 0);
+    remove_dentry(d_inode, f_inode->num);
+    f_inode->nlinks--;
+    if (!f_inode->nlinks) {
+        for (size_t i = 0; i < N_BLOCKS; i++) {
+            off_t block = f_inode->blocks[i];
+            if (block) {
+                free_block(block);
+            }
+        }
+        free_inode(f_inode);
+    }
+    return 0;
 }
 int
 wfs_rmdir(const char* path)
