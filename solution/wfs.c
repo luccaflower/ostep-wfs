@@ -292,20 +292,23 @@ free_block(off_t blk_offset)
 char*
 data_offset(struct wfs_inode* inode, off_t offset, int alloc)
 {
-    (void)inode;
-    (void)offset;
-    (void)alloc;
-    /*
-    - Translate a file byte offset into a location within the on-disk storage.
-    - Support the inode’s addressing model (direct blocks plus a single level of
-    indirection).
-    - Enforce capacity limits and report errors appropriately.
-    - Optionally provision storage for missing pieces when requested.
-    - Return a pointer into the mapped image at the resolved location within a
-    block.
-    */
-    wfs_error = -ENOSPC;
-    return NULL;
+    size_t block_i = offset / BLOCK_SIZE;
+    size_t block_offset = offset % BLOCK_SIZE;
+    if (block_i >= N_BLOCKS) {
+        wfs_error = -ENOSPC;
+        return NULL;
+    }
+    off_t data_offset = inode->blocks[block_i];
+    if (!data_offset && alloc) {
+        data_offset = allocate_data_block();
+        if (data_offset < 0) {
+            return NULL;
+        }
+        inode->blocks[block_i] = data_offset;
+    } else if (!data_offset) {
+        return NULL;
+    }
+    return (char*)mregion + data_offset + block_offset;
 }
 
 void
@@ -487,22 +490,21 @@ wfs_read(const char* path,
     // TODO: offset
     size_t read = 0;
     size_t max_read = len < inode->size ? len : inode->size;
-    size_t block_i = 0;
-    while (read < max_read && block_i < N_BLOCKS) {
-        off_t data_offset = inode->blocks[block_i];
-        if (!data_offset) {
+    while (read < max_read) {
+        char* data = data_offset(inode, read, 0);
+        if (!data) {
             printf(
               "WARN: no block, yet size implies more data to read [inode=%d]\n",
               inode->num);
             return read;
         }
-        char* data = (char*)mregion + data_offset;
         size_t to_read =
           BLOCK_SIZE < max_read - read ? BLOCK_SIZE : max_read - read;
-        printf("read: copying %zu bytes into output buffer\n", to_read);
+        printf("DEBUG wfs_read: copying %zu bytes into output buffer\n",
+               to_read);
+        printf("DEBUG wfs_read: reading block: %s\n", data);
         memcpy(&buf[read], data, to_read);
         read += to_read;
-        block_i++;
     }
     return read;
 }
@@ -522,31 +524,19 @@ wfs_write(const char* path,
     if (get_inode_err) {
         return get_inode_err;
     }
-    size_t block_i = inode->size / BLOCK_SIZE;
-    size_t offset = inode->size % BLOCK_SIZE;
     // TODO: indirect blocks
     // TODO: offset
     size_t written = 0;
-    printf(
-      "write [len=%zu block_i=%zu block_offset=%zu]\n", len, block_i, offset);
     while (written < len) {
-        if (block_i >= N_BLOCKS) {
-            return -ENOSPC;
+        char* data = data_offset(inode, written, 1);
+        if (!data) {
+            return wfs_error;
         }
-        off_t block_num = inode->blocks[block_i];
-        if (!block_num) {
-            block_num = allocate_data_block();
-            inode->blocks[block_i] = block_num;
-        }
-        char* data = (char*)mregion + block_num + offset;
-        size_t to_write = len - written > (BLOCK_SIZE - offset)
-                            ? (BLOCK_SIZE - offset)
-                            : len - written;
+        size_t to_write =
+          len - written > BLOCK_SIZE ? BLOCK_SIZE : len - written;
         memcpy(data, &buf[written], to_write);
-        offset = 0;
         written += to_write;
         inode->size += to_write;
-        block_i++;
     }
     return written;
 }
