@@ -40,6 +40,8 @@
 void* mregion; // mapped disk image
 int wfs_error; // last error to return through FUSE
 
+#define MAX(x, y) ((x) > (y) ? (x) : (y))
+
 /* ------ libc ------- */
 
 void
@@ -287,28 +289,109 @@ free_block(off_t blk_offset)
     /* TODO: Mark the data block free in the data bitmap and zero it. */
 }
 
+static int
+make_indirect(struct wfs_inode* inode)
+{
+    off_t indirect_offset = allocate_data_block();
+    if (!indirect_offset) {
+        return wfs_error;
+    }
+    char* indirect_block = (char*)mregion + indirect_offset;
+    memcpy(indirect_block, inode->blocks, N_BLOCKS * sizeof(*inode->blocks));
+    memset(inode->blocks, 0, N_BLOCKS * sizeof(*inode->blocks));
+    inode->blocks[0] = indirect_offset;
+    return 0;
+}
+
+static char*
+data_offset_direct(struct wfs_inode* inode,
+                   size_t block_i,
+                   size_t block_offset,
+                   int alloc)
+{
+    off_t data_offset = inode->blocks[block_i];
+    if (!data_offset && alloc) {
+        data_offset = allocate_data_block();
+        if (!data_offset) {
+            return NULL;
+        }
+        inode->blocks[block_i] = data_offset;
+    }
+    assert(data_offset);
+    return (char*)mregion + data_offset + block_offset;
+}
+
+static char*
+data_offset_indirect(struct wfs_inode* inode,
+                     size_t block_i,
+                     size_t block_offset,
+                     int alloc)
+{
+    size_t iblock_num = block_i / N_BLOCKS_IND;
+    size_t iblock_i = block_i % N_BLOCKS_IND;
+    off_t iblock_offset = inode->blocks[iblock_num];
+    if (!iblock_offset && alloc) {
+        assert(iblock_i == 0);
+        iblock_offset = allocate_data_block();
+        if (!iblock_offset) {
+            wfs_error = -ENOSPC;
+            return NULL;
+        }
+        inode->blocks[iblock_num] = iblock_offset;
+    }
+    assert(iblock_offset);
+    off_t* dblocks = (off_t*)((char*)mregion + iblock_offset);
+    off_t dblock = dblocks[iblock_i];
+    if (!dblock && alloc) {
+        dblock = allocate_data_block();
+        if (!dblock) {
+            wfs_error = -ENOSPC;
+            return NULL;
+        }
+        dblocks[iblock_i] = dblock;
+    }
+    assert(dblock);
+    return (char*)mregion + dblock;
+}
+
 /* Return pointer to file offset; alloc if requested. Supports direct + single
  * indirect. */
 char*
 data_offset(struct wfs_inode* inode, off_t offset, int alloc)
 {
+    // round up
+    size_t total_blocks = (inode->size + BLOCK_SIZE - 1) / BLOCK_SIZE;
     size_t block_i = offset / BLOCK_SIZE;
     size_t block_offset = offset % BLOCK_SIZE;
-    if (block_i >= N_BLOCKS) {
-        wfs_error = -ENOSPC;
+    // invariants:
+    //  - cannot read starting from beyond the end of the file
+    //  - new allocations must always be at the end of the current file
+    //    i.e if file is X blocks long, you can't allocate to block X + y, where
+    //    y > 1
+    if (block_i >= total_blocks && !alloc) {
+        // reading, starting from beyond the end of the file.
+        wfs_error = -ESPIPE;
+        return NULL;
+    } else if (block_i > total_blocks) {
+        // writing to block X + y, where X is the last block, and y > 1
+        wfs_error = -ESPIPE;
         return NULL;
     }
-    off_t data_offset = inode->blocks[block_i];
-    if (!data_offset && alloc) {
-        data_offset = allocate_data_block();
-        if (data_offset < 0) {
+
+    if (total_blocks + alloc <= N_BLOCKS) {
+        return data_offset_direct(inode, block_i, block_offset, alloc);
+    } else if (total_blocks == N_BLOCKS && alloc) {
+        assert(total_blocks == N_BLOCKS);
+        int err = make_indirect(inode);
+        if (err) {
+            wfs_error = err;
             return NULL;
         }
-        inode->blocks[block_i] = data_offset;
-    } else if (!data_offset) {
-        return NULL;
+        return data_offset_indirect(inode, block_i, block_offset, alloc);
+
+    } else {
+        return data_offset_indirect(inode, block_i, block_offset, alloc);
     }
-    return (char*)mregion + data_offset + block_offset;
 }
 
 void
@@ -375,8 +458,7 @@ wfs_getattr(const char* path, struct stat* st)
 {
     printf("wfs_getattr: %s\n", path);
     struct wfs_inode* inode;
-    char* path_cpy = Malloc(strlen(path) + 1);
-    strcpy(path_cpy, path);
+    char* path_cpy = strdup(path);
     int err = get_inode_from_path(path_cpy, &inode);
     free(path_cpy);
     if (err) {
@@ -388,14 +470,20 @@ wfs_getattr(const char* path, struct stat* st)
 }
 
 static char*
-prefix_from(const char* path, const char** name)
+prefix_from(const char* path, const char** name_out)
 {
-    *name = strrchr(path, '/') + 1;
-    ptrdiff_t prefix_len = *name - path;
+    if (!strcmp(path, "/")) {
+        return strdup(path);
+    }
+    char* name = strrchr(path, '/') + 1;
+    ptrdiff_t prefix_len = name - path;
     assert(prefix_len > 0);
     char* prefix = Malloc(prefix_len + 1);
     memcpy(prefix, path, prefix_len);
     prefix[prefix_len] = '\0';
+    if (name_out) {
+        *name_out = name;
+    }
     return prefix;
 }
 
@@ -411,9 +499,8 @@ create_inode(struct wfs_inode* parent,
     }
     fillin_inode(new_node, mode);
 
-    char* name_cpy = Malloc(strlen(name) + 1);
+    char* name_cpy = strdup(name);
     strcpy(name_cpy, name);
-    name_cpy[strlen(name)] = '\0';
     int add_dentry_err = add_dentry(parent, new_node->num, name_cpy);
     if (add_dentry_err) {
         printf("wfs_mknod: %s, %s\n", name_cpy, strerror(-add_dentry_err));
@@ -478,8 +565,7 @@ wfs_read(const char* path,
 {
     (void)fi;
     printf("wfs_read: %s\n", path);
-    char* path_cpy = Malloc(strlen(path) + 1);
-    strcpy(path_cpy, path);
+    char* path_cpy = strdup(path);
     struct wfs_inode* inode;
     int err = get_inode_from_path(path_cpy, &inode);
     free(path_cpy);
@@ -487,11 +573,10 @@ wfs_read(const char* path,
         printf("wfs_read: %s\n", strerror(-err));
         return err;
     }
-    // TODO: offset
     size_t read = 0;
     size_t max_read = len < inode->size ? len : inode->size;
     while (read < max_read) {
-        char* data = data_offset(inode, read, 0);
+        char* data = data_offset(inode, read + off, 0);
         if (!data) {
             printf(
               "WARN: no block, yet size implies more data to read [inode=%d]\n",
@@ -518,17 +603,16 @@ wfs_write(const char* path,
     (void)fi;
     printf("wfs_write: %s\n", path);
     struct wfs_inode* inode;
-    char* path_cpy = Malloc(strlen(path) + 1);
-    strcpy(path_cpy, path);
+    char* path_cpy = strdup(path);
     int get_inode_err = get_inode_from_path(path_cpy, &inode);
+    free(path_cpy);
     if (get_inode_err) {
         return get_inode_err;
     }
-    // TODO: indirect blocks
-    // TODO: offset
+
     size_t written = 0;
     while (written < len) {
-        char* data = data_offset(inode, written, 1);
+        char* data = data_offset(inode, written + off, 1);
         if (!data) {
             return wfs_error;
         }
@@ -536,7 +620,7 @@ wfs_write(const char* path,
           len - written > BLOCK_SIZE ? BLOCK_SIZE : len - written;
         memcpy(data, &buf[written], to_write);
         written += to_write;
-        inode->size += to_write;
+        inode->size = MAX(off + written, inode->size);
     }
     return written;
 }
@@ -550,8 +634,7 @@ wfs_readdir(const char* path,
     (void)off;
     (void)fi; /* TODO */
     printf("wfs_readdir: %s\n", path);
-    char* path_cpy = Malloc(strlen(path) + 1);
-    strcpy(path_cpy, path);
+    char* path_cpy = strdup(path);
     struct wfs_inode* node;
     int err = get_inode_from_path(path_cpy, &node);
     if (err) {
@@ -567,7 +650,7 @@ wfs_readdir(const char* path,
         }
         struct wfs_dentry* dirs = (struct wfs_dentry*)((char*)mregion + offset);
         for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
-            if (!dirs[j].num && !*dirs->name) {
+            if (!dirs[j].num) {
                 continue;
             }
             struct wfs_inode* inode = &root[dirs[j].num];
