@@ -434,10 +434,31 @@ add_dentry(struct wfs_inode* parent, int num, char* name)
 int
 remove_dentry(struct wfs_inode* dir, int inum)
 {
-    /*TODO: Use inode 0 as a "deleted" inode.
-    So any directory entry could be marked as 0 to indicate it is deleted.
-    Removed dentries can result in "holes" in the dentry list, thus it is
-    important to use the first available slot in add_dentry() */
+    int found = 0;
+    for (size_t i = 0; i < N_BLOCKS; i++) {
+        off_t offset = dir->blocks[i];
+        if (!offset) {
+            continue;
+        }
+        struct wfs_dentry* dentries =
+          (struct wfs_dentry*)((char*)mregion + offset);
+        for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
+            if (dentries[j].num == inum) {
+                memset(&dentries[j], 0, sizeof(*dentries));
+                struct wfs_inode* inode = retrieve_inode(inum);
+                assert(inode->nlinks);
+                inode->nlinks--;
+                if (!inode->nlinks) {
+                    free_inode(inode);
+                }
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            break;
+        }
+    }
     return 0;
 }
 
@@ -500,7 +521,6 @@ create_inode(struct wfs_inode* parent,
     fillin_inode(new_node, mode);
 
     char* name_cpy = strdup(name);
-    strcpy(name_cpy, name);
     int add_dentry_err = add_dentry(parent, new_node->num, name_cpy);
     if (add_dentry_err) {
         printf("wfs_mknod: %s, %s\n", name_cpy, strerror(-add_dentry_err));
@@ -637,6 +657,7 @@ wfs_readdir(const char* path,
     char* path_cpy = strdup(path);
     struct wfs_inode* node;
     int err = get_inode_from_path(path_cpy, &node);
+    free(path_cpy);
     if (err) {
         return err;
     }
@@ -665,18 +686,10 @@ wfs_readdir(const char* path,
     }
     return 0;
 }
-int
-wfs_unlink(const char* path)
+
+static int
+do_unlink(struct wfs_inode* d_inode, const char* name)
 {
-    /* TODO */
-    printf("wfs_unlink: %s\n", path);
-    const char* name = path;
-    char* prefix = prefix_from(path, &name);
-    struct wfs_inode* d_inode;
-    int err = get_inode_from_path(prefix, &d_inode);
-    if (err) {
-        return err;
-    }
     int found = 0;
     struct wfs_inode* f_inode;
     for (size_t i = 0; i < N_BLOCKS; i++) {
@@ -687,7 +700,7 @@ wfs_unlink(const char* path)
         struct wfs_dentry* dir_entries =
           (struct wfs_dentry*)((char*)mregion + dentry_offset);
         for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
-            if (!strcmp(name, dir_entries[j].name)) {
+            if (dir_entries[j].num && !strcmp(name, dir_entries[j].name)) {
                 f_inode = retrieve_inode(dir_entries[j].num);
                 found = 1;
                 break;
@@ -700,26 +713,74 @@ wfs_unlink(const char* path)
     if (!found) {
         return -ENOENT;
     }
-    assert(f_inode->nlinks > 0);
+    assert(f_inode->nlinks);
     remove_dentry(d_inode, f_inode->num);
     f_inode->nlinks--;
     if (!f_inode->nlinks) {
-        for (size_t i = 0; i < N_BLOCKS; i++) {
-            off_t block = f_inode->blocks[i];
-            if (block) {
-                free_block(block);
-            }
-        }
         free_inode(f_inode);
     }
     return 0;
+}
+
+int
+wfs_unlink(const char* path)
+{
+    /* TODO */
+    printf("wfs_unlink: %s\n", path);
+    const char* name = path;
+    char* prefix = prefix_from(path, &name);
+    struct wfs_inode* d_inode;
+    int err = get_inode_from_path(prefix, &d_inode);
+    free(prefix);
+    if (err) {
+        return err;
+    }
+    return do_unlink(d_inode, name);
 }
 int
 wfs_rmdir(const char* path)
 {
     /* TODO */
     printf("wfs_rmdir: %s\n", path);
-    return -ENOSYS;
+    struct wfs_inode* d_inode;
+    char* path_cpy = strdup(path);
+    int err = get_inode_from_path(path_cpy, &d_inode);
+    free(path_cpy);
+    if (err) {
+        return err;
+    }
+    if (!(d_inode->mode & S_IFDIR)) {
+        return -ENOTDIR;
+    }
+    for (size_t i = 0; i < N_BLOCKS; i++) {
+        off_t offset = d_inode->blocks[i];
+        if (!offset) {
+            continue;
+        }
+        struct wfs_dentry* dentries =
+          (struct wfs_dentry*)((char*)mregion + offset);
+        for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
+            if (!dentries[j].num) {
+                continue;
+            }
+            struct wfs_inode* inode = retrieve_inode(dentries[j].num);
+            assert(inode->nlinks);
+            inode->nlinks--;
+            if (!inode->nlinks) {
+                free_inode(inode);
+            }
+        }
+    }
+    const char* name;
+    char* prefix = prefix_from(path, &name);
+    struct wfs_inode* parent_inode;
+    err = get_inode_from_path(prefix, &parent_inode);
+    if (err) {
+        return err;
+    }
+    remove_dentry(parent_inode, d_inode->num);
+    free_inode(d_inode);
+    return 0;
 }
 
 /* TODO PART 2: statfs implementation */
