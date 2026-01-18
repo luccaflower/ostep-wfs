@@ -200,21 +200,34 @@ get_inode_from_path(char* path, struct wfs_inode** inode)
     *inode = current;
     return 0;
 }
+
+static int
+bit_occupied(uint32_t position, uint32_t* bitmap)
+{
+    uint32_t pos_i = position / (sizeof(*bitmap) * 8);
+    uint32_t pos_off = position % (sizeof(*bitmap) * 8);
+    uint32_t bit = 1 << pos_off;
+    return (bitmap[pos_i] & bit) != 0;
+}
+
 void
 free_bitmap(uint32_t position, uint32_t* bitmap)
 {
-    /*TODO: Clear the bit at 'position' in the bitmap */
+    uint32_t pos_i = position / (sizeof(*bitmap) * 8);
+    uint32_t pos_off = position % (sizeof(*bitmap) * 8);
+    uint32_t bit = 1 << pos_off;
+    assert(bitmap[pos_i] & bit);
+    bitmap[pos_i] = bitmap[pos_i] & ~bit;
 }
 
 struct wfs_inode*
 retrieve_inode(int inum)
 {
-    /* TODO:
-     * Also validate 'inum' via the inode bitmap before
-     * returning. */
     struct wfs_sb* sb = get_super();
     struct wfs_inode* inodes =
       (struct wfs_inode*)((char*)mregion + sb->i_blocks_ptr);
+    uint32_t* bitmap = (uint32_t*)((char*)mregion + sb->i_bitmap_ptr);
+    assert(bit_occupied(inum, bitmap));
     return &inodes[inum];
 }
 
@@ -244,7 +257,6 @@ allocate_inode(void)
     /* TODO: Allocate an inode slot by marking the inode bitmap and return a
      * pointer to the inode block within the mapped image (or NULL on failure).
      */
-    printf("allocating data block\n");
     struct wfs_sb* super = get_super();
     uint32_t* bitmap = (uint32_t*)((char*)mregion + super->i_bitmap_ptr);
     ssize_t num =
@@ -257,13 +269,14 @@ allocate_inode(void)
       (struct wfs_inode*)((char*)mregion + super->i_blocks_ptr);
     struct wfs_inode* node = &root[num];
     node->num = num;
+    printf("allocating inode %zd\n", num);
+    assert(bit_occupied(num, bitmap));
     return node;
 }
 
 off_t
 allocate_data_block(void)
 {
-    printf("allocating data block\n");
     struct wfs_sb* super = get_super();
     uint32_t* bitmap = (uint32_t*)((char*)mregion + super->d_bitmap_ptr);
     ssize_t num =
@@ -272,21 +285,56 @@ allocate_data_block(void)
         wfs_error = -ENOSPC;
         return 0;
     }
+    printf("DEBUG: allocating data block %zd\n", num);
     return super->d_blocks_ptr + (BLOCK_SIZE * num);
 }
 
 void
 free_inode(struct wfs_inode* inode)
 {
-    (void)inode;
-    /* TODO: Clear the inode bitmap entry and zero the inode block. */
+    printf("DEBUG: freeing inode %d\n", inode->num);
+    size_t total_blocks = (inode->size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (total_blocks <= N_BLOCKS) {
+        for (size_t i = 0; i < N_BLOCKS; i++) {
+            off_t offset = inode->blocks[i];
+            if (!offset) {
+                continue;
+            }
+            free_block(inode->blocks[i]);
+        }
+    } else {
+        for (size_t i = 0; i < N_BLOCKS; i++) {
+            off_t i_offset = inode->blocks[i];
+            if (!i_offset) {
+                break;
+            }
+            off_t* d_blocks = (off_t*)((char*)mregion + i_offset);
+            for (size_t j = 0; j < N_BLOCKS_IND; j++) {
+                off_t d_offset = d_blocks[j];
+                if (!d_offset) {
+                    break;
+                }
+                free_block(d_offset);
+            }
+            free_block(i_offset);
+        }
+    }
+    struct wfs_sb* sb = get_super();
+    uint32_t* i_bitmap = (uint32_t*)((char*)mregion + sb->i_bitmap_ptr);
+    free_bitmap(inode->num, i_bitmap);
+    memset(inode, 0, sizeof(*inode));
 }
 
 void
 free_block(off_t blk_offset)
 {
-    (void)blk_offset;
-    /* TODO: Mark the data block free in the data bitmap and zero it. */
+    struct wfs_sb* sb = get_super();
+    char* block = (char*)mregion + blk_offset;
+    memset(block, 0, BLOCK_SIZE);
+    assert((blk_offset - sb->d_blocks_ptr) % BLOCK_SIZE == 0);
+    uint32_t block_num = (blk_offset - sb->d_blocks_ptr) / BLOCK_SIZE;
+    uint32_t* d_bitmap = (uint32_t*)((char*)mregion + sb->d_bitmap_ptr);
+    free_bitmap(block_num, d_bitmap);
 }
 
 static int
@@ -444,13 +492,13 @@ remove_dentry(struct wfs_inode* dir, int inum)
           (struct wfs_dentry*)((char*)mregion + offset);
         for (size_t j = 0; j < DIR_PER_BLOCK; j++) {
             if (dentries[j].num == inum) {
-                memset(&dentries[j], 0, sizeof(*dentries));
+                printf("DEBUG: removing dentry %s->%d\n",
+                       dentries[j].name,
+                       dentries[j].num);
                 struct wfs_inode* inode = retrieve_inode(inum);
                 assert(inode->nlinks);
                 inode->nlinks--;
-                if (!inode->nlinks) {
-                    free_inode(inode);
-                }
+                memset(&dentries[j], 0, sizeof(*dentries));
                 found = 1;
                 break;
             }
@@ -715,7 +763,6 @@ do_unlink(struct wfs_inode* d_inode, const char* name)
     }
     assert(f_inode->nlinks);
     remove_dentry(d_inode, f_inode->num);
-    f_inode->nlinks--;
     if (!f_inode->nlinks) {
         free_inode(f_inode);
     }
