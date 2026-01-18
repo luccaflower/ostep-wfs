@@ -62,6 +62,9 @@ struct wfs_inode
     gid_t gid;   /* Group ID of owner */
     off_t size;  /* Total size, in bytes */
     int nlinks;  /* Number of links */
+    struct timespec ctime;
+    struct timespec atime;
+    struct timespec mtime;
     off_t blocks[N_BLOCKS];
 };
 

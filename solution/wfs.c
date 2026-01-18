@@ -231,6 +231,40 @@ retrieve_inode(int inum)
     return &inodes[inum];
 }
 
+static size_t
+available_bits(uint32_t* bitmap, size_t len)
+{
+    size_t sum = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint32_t bm_region = bitmap[i];
+        if (bm_region == 0xFFFFFFFF) {
+            continue;
+        }
+        for (uint32_t k = 0; k < 32; k++) {
+            if (!((bm_region >> k) & 1)) {
+                sum++;
+            }
+        }
+    }
+    return sum;
+}
+
+static size_t
+available_inodes(void)
+{
+    struct wfs_sb* sb = get_super();
+    uint32_t* bitmap = (uint32_t*)((char*)mregion + sb->i_bitmap_ptr);
+    return available_bits(bitmap, sb->num_inodes / (sizeof(*bitmap) * 8));
+}
+
+static size_t
+available_blocks(void)
+{
+    struct wfs_sb* sb = get_super();
+    uint32_t* bitmap = (uint32_t*)((char*)mregion + sb->d_bitmap_ptr);
+    return available_bits(bitmap, sb->num_data_blocks / (sizeof(*bitmap) * 8));
+}
+
 ssize_t
 allocate_block(uint32_t* bitmap, size_t len)
 {
@@ -254,9 +288,6 @@ allocate_block(uint32_t* bitmap, size_t len)
 struct wfs_inode*
 allocate_inode(void)
 {
-    /* TODO: Allocate an inode slot by marking the inode bitmap and return a
-     * pointer to the inode block within the mapped image (or NULL on failure).
-     */
     struct wfs_sb* super = get_super();
     uint32_t* bitmap = (uint32_t*)((char*)mregion + super->i_bitmap_ptr);
     ssize_t num =
@@ -450,8 +481,10 @@ fillin_inode(struct wfs_inode* inode, mode_t mode)
     inode->gid = getgid();
     inode->size = 0;
     inode->nlinks = 1;
+    timespec_get(&inode->ctime, TIME_UTC);
+    timespec_get(&inode->atime, TIME_UTC);
+    timespec_get(&inode->mtime, TIME_UTC);
     memset(inode->blocks, 0, sizeof(inode->blocks));
-    /* TODO PART 3: Initialize time fields to now. */
     /* TODO PART 4: Initialize color = none. */
 }
 
@@ -519,6 +552,9 @@ mapattr(struct wfs_inode* inode, struct stat* st)
     st->st_gid = inode->gid;      /* Group ID of owner */
     st->st_nlink = inode->nlinks; /* Number of links */
     st->st_size = inode->size;
+    st->st_ctim = inode->ctime;
+    st->st_atim = inode->atime;
+    st->st_mtim = inode->mtime;
 }
 
 /* --------------------------- FUSE Operations ------------------------------ */
@@ -602,7 +638,6 @@ wfs_mknod(const char* path, mode_t mode, dev_t dev)
 int
 wfs_mkdir(const char* path, mode_t mode)
 {
-    /* TODO */
     printf("wfs_mkdir: %s\n", path);
     const char* name;
     char* prefix = prefix_from(path, &name);
@@ -659,6 +694,7 @@ wfs_read(const char* path,
         memcpy(&buf[read], data, to_read);
         read += to_read;
     }
+    timespec_get(&inode->atime, TIME_UTC);
     return read;
 }
 int
@@ -690,6 +726,10 @@ wfs_write(const char* path,
         written += to_write;
         inode->size = MAX(off + written, inode->size);
     }
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    inode->ctime = ts;
+    inode->mtime = ts;
     return written;
 }
 int
@@ -699,7 +739,6 @@ wfs_readdir(const char* path,
             off_t off,
             struct fuse_file_info* fi)
 {
-    (void)off;
     (void)fi; /* TODO */
     printf("wfs_readdir: %s\n", path);
     char* path_cpy = strdup(path);
@@ -772,7 +811,6 @@ do_unlink(struct wfs_inode* d_inode, const char* name)
 int
 wfs_unlink(const char* path)
 {
-    /* TODO */
     printf("wfs_unlink: %s\n", path);
     const char* name = path;
     char* prefix = prefix_from(path, &name);
@@ -830,13 +868,19 @@ wfs_rmdir(const char* path)
     return 0;
 }
 
-/* TODO PART 2: statfs implementation */
 int
 wfs_statfs(const char* path, struct statvfs* st)
 {
-    (void)path; /* TODO */
     printf("wfs_statfs: %s\n", path);
-    return -ENOSYS;
+    struct wfs_sb* sb = get_super();
+    st->f_bsize = BLOCK_SIZE;
+    st->f_frsize = BLOCK_SIZE;
+    st->f_blocks = sb->num_data_blocks;
+    st->f_bfree = available_blocks();
+    st->f_files = sb->num_inodes;
+    st->f_ffree = available_inodes();
+
+    return 0;
 }
 
 /* TODO PART 3: ensure time updates in read/write/readdir/add/remove operations
