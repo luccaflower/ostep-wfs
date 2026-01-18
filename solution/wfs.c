@@ -481,9 +481,11 @@ fillin_inode(struct wfs_inode* inode, mode_t mode)
     inode->gid = getgid();
     inode->size = 0;
     inode->nlinks = 1;
-    timespec_get(&inode->ctime, TIME_UTC);
-    timespec_get(&inode->atime, TIME_UTC);
-    timespec_get(&inode->mtime, TIME_UTC);
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    inode->ctime = ts;
+    inode->atime = ts;
+    inode->mtime = ts;
     memset(inode->blocks, 0, sizeof(inode->blocks));
     /* TODO PART 4: Initialize color = none. */
 }
