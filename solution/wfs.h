@@ -62,6 +62,7 @@ struct wfs_inode
     gid_t gid;   /* Group ID of owner */
     off_t size;  /* Total size, in bytes */
     int nlinks;  /* Number of links */
+    wfs_color_t color;
     struct timespec ctime;
     struct timespec atime;
     struct timespec mtime;
@@ -78,7 +79,7 @@ struct wfs_dentry
 #define DIR_PER_BLOCK (BLOCK_SIZE / sizeof(struct wfs_dentry))
 
 int
-get_inode_from_path(char* path, struct wfs_inode** inode);
+get_inode_from_path(const char* path, struct wfs_inode** inode);
 char*
 data_offset(struct wfs_inode* inode, off_t offset, int alloc);
 int

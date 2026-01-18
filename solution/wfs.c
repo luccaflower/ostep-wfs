@@ -81,6 +81,26 @@ Realloc(void* oldptr, size_t newsize)
     return newptr;
 }
 
+size_t
+Fread(void* buf, size_t size, size_t n, FILE* fd)
+{
+    size_t read = fread(buf, size, n, fd);
+    if (!read && !feof(fd)) {
+        unix_error("fread", errno);
+    }
+    return read;
+}
+
+FILE*
+Fopen(const char* file, const char* mode)
+{
+    FILE* fd = fopen(file, mode);
+    if (!fd) {
+        unix_error("fopen", errno);
+    }
+    return fd;
+}
+
 struct color_entry
 {
     const char* name;
@@ -160,14 +180,29 @@ wfs_color_from_code(uint8_t code)
 void
 strip_ansi_codes(const char* in, char* out, size_t out_len)
 {
-    /*TODO*/
+    size_t i = 0;
+    while (*in && i < out_len) {
+        if (*in == '\033') {
+            in += 5;
+        } else {
+            *out++ = *in++;
+            i++;
+        }
+    }
+    if (i < out_len) {
+        *out = '\0';
+    } else {
+        *(out - 1) = '\0';
+    }
 }
 
 int
-get_inode_from_path(char* path, struct wfs_inode** inode)
+get_inode_from_path(const char* path, struct wfs_inode** inode)
 {
+    char* stripped = Malloc(strlen(path) + 1);
+    strip_ansi_codes(path, stripped, strlen(path) + 1);
     char *head, *tail;
-    tail = path + 1;
+    tail = stripped + 1;
     struct wfs_sb* super = get_super();
     struct wfs_inode* root =
       (struct wfs_inode*)((char*)mregion + super->i_blocks_ptr);
@@ -198,6 +233,7 @@ get_inode_from_path(char* path, struct wfs_inode** inode)
         }
     }
     *inode = current;
+    free(stripped);
     return 0;
 }
 
@@ -486,6 +522,7 @@ fillin_inode(struct wfs_inode* inode, mode_t mode)
     inode->ctime = ts;
     inode->atime = ts;
     inode->mtime = ts;
+    inode->color = WFS_COLOR_NONE;
     memset(inode->blocks, 0, sizeof(inode->blocks));
     /* TODO PART 4: Initialize color = none. */
 }
@@ -565,9 +602,7 @@ wfs_getattr(const char* path, struct stat* st)
 {
     printf("wfs_getattr: %s\n", path);
     struct wfs_inode* inode;
-    char* path_cpy = strdup(path);
-    int err = get_inode_from_path(path_cpy, &inode);
-    free(path_cpy);
+    int err = get_inode_from_path(path, &inode);
     if (err) {
         printf("wfs_getattr: %s\n", strerror(-err));
         return err;
@@ -670,10 +705,8 @@ wfs_read(const char* path,
 {
     (void)fi;
     printf("wfs_read: %s\n", path);
-    char* path_cpy = strdup(path);
     struct wfs_inode* inode;
-    int err = get_inode_from_path(path_cpy, &inode);
-    free(path_cpy);
+    int err = get_inode_from_path(path, &inode);
     if (err) {
         printf("wfs_read: %s\n", strerror(-err));
         return err;
@@ -709,9 +742,7 @@ wfs_write(const char* path,
     (void)fi;
     printf("wfs_write: %s\n", path);
     struct wfs_inode* inode;
-    char* path_cpy = strdup(path);
-    int get_inode_err = get_inode_from_path(path_cpy, &inode);
-    free(path_cpy);
+    int get_inode_err = get_inode_from_path(path, &inode);
     if (get_inode_err) {
         return get_inode_err;
     }
@@ -743,10 +774,24 @@ wfs_readdir(const char* path,
 {
     (void)fi; /* TODO */
     printf("wfs_readdir: %s\n", path);
-    char* path_cpy = strdup(path);
     struct wfs_inode* node;
-    int err = get_inode_from_path(path_cpy, &node);
-    free(path_cpy);
+    pid_t proc = fuse_get_context()->pid;
+    printf("DEBUG: calling pid=%d\n", proc);
+    char command_path[256] = { 0 };
+    snprintf(command_path, 256, "/proc/%d/comm", proc);
+    FILE* fd = Fopen(command_path, "r");
+    char command_name[256] = { 0 };
+    size_t read = fread(command_name, 1, 256, fd);
+    printf("DEBUG: read %zu bytes from %s\n", read, command_path);
+    command_name[255] = '\0'; // safety
+    int color_coded = 0;
+    printf("DEBUG: command name=%s\n", command_name);
+    if (!strcmp("ls\n", command_name)) {
+        printf("DEBUG: set color coded\n");
+        color_coded = 1;
+    }
+
+    int err = get_inode_from_path(path, &node);
     if (err) {
         return err;
     }
@@ -767,7 +812,23 @@ wfs_readdir(const char* path,
             struct stat st;
             memset(&st, 0, sizeof(st));
             mapattr(inode, &st);
-            int fill_err = filler(buf, dirs[j].name, &st, 0);
+            char name_out[MAX_NAME + 9] = { 0 };
+            if (color_coded) {
+                printf("DEBUG: color coded\n");
+                const wfs_color_info* info = wfs_color_from_code(inode->color);
+                snprintf(name_out,
+                         MAX_NAME + 9,
+                         "%s%s%s",
+                         info->ansi,
+                         dirs[j].name,
+                         inode->color ? "\033[0m" : "");
+                printf("DEBUG: name output: %s\n", name_out);
+            } else {
+                printf("DEBUG: not color coded\n");
+                strncpy(name_out, dirs[j].name, MAX_NAME);
+                printf("DEBUG: name output: %s\n", name_out);
+            }
+            int fill_err = filler(buf, name_out, &st, 0);
             if (fill_err) {
                 return -ENOMEM;
             }
@@ -830,9 +891,7 @@ wfs_rmdir(const char* path)
     /* TODO */
     printf("wfs_rmdir: %s\n", path);
     struct wfs_inode* d_inode;
-    char* path_cpy = strdup(path);
-    int err = get_inode_from_path(path_cpy, &d_inode);
-    free(path_cpy);
+    int err = get_inode_from_path(path, &d_inode);
     if (err) {
         return err;
     }
@@ -862,6 +921,7 @@ wfs_rmdir(const char* path)
     char* prefix = prefix_from(path, &name);
     struct wfs_inode* parent_inode;
     err = get_inode_from_path(prefix, &parent_inode);
+    free(prefix);
     if (err) {
         return err;
     }
@@ -885,10 +945,6 @@ wfs_statfs(const char* path, struct statvfs* st)
     return 0;
 }
 
-/* TODO PART 3: ensure time updates in read/write/readdir/add/remove operations
-Atime: successful read of file data or directory list;
-Mtime/Ctime: upon content/metadata change */
-
 /* TODO PART 4: xattr user.color + colored names when process name == "ls" */
 int
 wfs_setxattr(const char* path,
@@ -897,28 +953,74 @@ wfs_setxattr(const char* path,
              size_t size,
              int flags)
 {
-    (void)path;
-    (void)name;
-    (void)value;
-    (void)size;
     (void)flags;
-    return -ENOSYS;
+    char value_cpy[32] = { 0 };
+    strncpy(value_cpy, value, size);
+    printf("wfs_setxattr: %s, %s=%s\n", path, name, value_cpy);
+    if (!strcmp("user.color", name)) {
+        uint8_t code;
+        int success = parse_color_name(value_cpy, &code);
+        if (!success) {
+            return -EINVAL;
+        }
+        struct wfs_inode* inode;
+        int err = get_inode_from_path(path, &inode);
+        if (err) {
+            return err;
+        }
+        printf("DEBUG: [inode=%d color=%d size=%zu]\n", inode->num, code, size);
+        inode->color = code;
+        timespec_get(&inode->ctime, TIME_UTC);
+
+        return 0;
+    } else {
+        return -ENOTSUP;
+    }
 }
 int
 wfs_getxattr(const char* path, const char* name, char* value, size_t size)
 {
-    (void)path;
-    (void)name;
-    (void)value;
-    (void)size;
-    return -ENOSYS;
+    printf("wfs_getxattr: %s, %s\n", path, name);
+    if (!strcmp("user.color", name)) {
+        struct wfs_inode* inode;
+        int err = get_inode_from_path(path, &inode);
+        if (err) {
+            return err;
+        }
+        const wfs_color_info* info = wfs_color_from_code(inode->color);
+        printf("DEBUG: [inode=%d colorcode=%d colorname=%s size=%zu]\n",
+               inode->num,
+               inode->color,
+               info->name,
+               size);
+        size_t to_copy = strlen(info->name) + 1;
+        if (to_copy > size) {
+            errno = ERANGE;
+            return -1;
+        }
+        strcpy(value, info->name);
+        printf("DEBUG: output value=%s\n", value);
+        return to_copy;
+    } else {
+        return -ENOTSUP;
+    }
 }
 int
 wfs_removexattr(const char* path, const char* name)
 {
-    (void)path;
-    (void)name;
-    return -ENOSYS;
+    printf("wfs_removexatrr: %s, %s\n", path, name);
+    if (!strcmp(name, "user.color")) {
+        struct wfs_inode* inode;
+        int err = get_inode_from_path(path, &inode);
+        if (err) {
+            return err;
+        }
+        inode->color = WFS_COLOR_NONE;
+        timespec_get(&inode->ctime, TIME_UTC);
+        return 0;
+    } else {
+        return -ENOTSUP;
+    }
 }
 
 static struct fuse_operations wfs_ops = {
